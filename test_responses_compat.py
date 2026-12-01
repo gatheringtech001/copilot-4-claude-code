@@ -556,3 +556,74 @@ def test_sanitize_responses_payload_normalizes_string_none_function_tool_schema_
     assert params["$defs"] == automation_schema["$defs"]
     assert report["tool_schemas_normalized"] == 1
     assert body["tools"][0]["parameters"]["type"] == "None"
+
+
+def test_model_catalog_merges_profiles_and_keeps_good_snapshot_on_partial_failure(cp4cc, monkeypatch):
+    monkeypatch.setattr(cp4cc, "get_api_key", lambda: "test")
+    monkeypatch.setattr(cp4cc, "get_api_base", lambda: "https://example.test")
+    profiles = []
+    secondary_fails = False
+
+    def upstream(url, *, headers, timeout):
+        assert url == "https://example.test/models"
+        secondary = headers["user-agent"] == "cp4cc"
+        profiles.append(secondary)
+        if secondary and secondary_fails:
+            return httpx.Response(503, request=httpx.Request("GET", url))
+        rows = (
+            [{"id": "gpt-6.2-sol", "name": "Duplicate"},
+             {"id": "gemini-4-argon", "supported_endpoints": ["/chat/completions"]}]
+            if secondary else
+            [{"id": "gpt-6.2-sol", "name": "Sol", "supported_endpoints": ["/responses"]},
+             {"id": "gpt-6.2-astra", "supported_endpoints": ["/responses"]}]
+        )
+        return httpx.Response(200, json={"data": rows}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(cp4cc.httpx, "get", upstream)
+    client = TestClient(cp4cc.app)
+    models = client.get("/v1/models").json()["data"]
+    assert [row["id"] for row in models] == ["gpt-6.2-sol", "gpt-6.2-astra", "gemini-4-argon"]
+    assert models[0]["display_name"] == "Sol"
+    assert cp4cc.get_model_info("gpt-6.2-sol")["supported_endpoints"] == ["/responses"]
+    assert profiles == [False, True]
+    secondary_fails = True
+    assert client.get("/v1/models/refresh").json()["models"] == [row["id"] for row in models]
+    assert profiles == [False, True, False, True]
+
+
+@pytest.mark.parametrize(("model", "expected_ua"), [
+    ("gemini-4-argon", "cp4cc"), ("gpt-6.2-sol", "vscode_codex"),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_uses_model_profile_on_initial_request_and_token_refresh(cp4cc, monkeypatch, model, expected_ua, stream):
+    monkeypatch.setattr(cp4cc, "get_api_key", lambda: "test")
+    monkeypatch.setattr(cp4cc, "get_api_base", lambda: "https://example.test")
+    monkeypatch.setattr(cp4cc, "invalidate_api_key_cache", lambda _: None)
+    monkeypatch.setattr(cp4cc, "audit_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cp4cc, "get_model_info", lambda model_id: (
+        {"id": model_id, "_cp4cc_chat_profile": "standard"} if model_id.startswith("gemini-") else None
+    ))
+    monkeypatch.setattr(cp4cc, "is_expired_ide_token_error", lambda status, _: status == 401)
+    original_client = httpx.AsyncClient
+    requests = []
+
+    def upstream(req):
+        assert req.url.path == "/chat/completions"
+        assert json.loads(req.content)["model"] == model
+        requests.append(req.headers["user-agent"])
+        if len(requests) == 1:
+            return httpx.Response(401, json={"error": "expired"})
+        if stream:
+            return httpx.Response(200, text='data: [DONE]\n\n')
+        return httpx.Response(200, json={"model": model, "choices": []})
+
+    monkeypatch.setattr(cp4cc.httpx, "AsyncClient", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(upstream), **kwargs,
+    ))
+    response = TestClient(cp4cc.app).post("/v1/chat/completions", json={
+        "model": model, "messages": [{"role": "user", "content": "test"}], "stream": stream,
+    })
+    assert response.status_code == 200
+    assert len(requests) == 2 and all(ua.startswith(expected_ua) for ua in requests)
+    if stream:
+        assert "data: [DONE]" in response.text

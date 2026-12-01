@@ -111,8 +111,11 @@ The header strip also provides one-click copy of the Claude Code configuration c
 | `GET /health` | Health check |
 | `GET /v1/models` | List available models (Anthropic format) |
 | `POST /v1/messages` | Main proxy endpoint (Anthropic format) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (Gemini, etc.) |
 | `POST /v1/responses` | OpenAI Responses API endpoint for Codex |
 | `GET /v1/models/refresh` | Force refresh model list |
+
+Model discovery merges the models reported by the two Copilot request profiles. Chat Completions selects the upstream profile automatically; Gemini is supported on this route, not on the Codex Responses route. Listing a model does not guarantee that it supports every API endpoint.
 | `GET /audit/sessions` | List all audit session files |
 | `GET /audit/current` | Current session audit log (JSON) |
 | `GET /ui` | Web dashboard |

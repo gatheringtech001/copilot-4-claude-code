@@ -1407,10 +1407,10 @@ def invalidate_api_key_cache(reason: str) -> None:
         logger.warning("Failed to invalidate cached Copilot API key: %s (%s)", reason, exc)
 
 
-def refresh_upstream_auth_after_401(req_id: str, endpoint: str, error_msg: str) -> tuple[str, dict]:
+def refresh_upstream_auth_after_401(req_id: str, endpoint: str, error_msg: str, *, profile: str = "codex") -> tuple[str, dict]:
     invalidate_api_key_cache(f"upstream {endpoint} req={req_id[:8]} returned token expiry: {error_msg[:200]}")
     api_key = get_api_key()
-    return f"{get_api_base()}{endpoint}", get_copilot_headers(api_key)
+    return f"{get_api_base()}{endpoint}", get_copilot_profile_headers(api_key, profile)
 
 
 def get_api_base(api_key_info: dict | None = None) -> str:
@@ -1709,23 +1709,64 @@ def is_invalid_encrypted_content_error(status_code: int, body_text: str | None) 
 
 _models_cache: list = []
 _models_cache_time: float = 0.0
+_models_by_profile: dict[str, list] = {}
+_models_lock = threading.Lock()
+
+
+def get_copilot_profile_headers(api_key: str, profile: str) -> dict:
+    headers = get_copilot_headers(api_key)
+    if profile == "standard":
+        headers["user-agent"] = "cp4cc"
+    return headers
 
 
 def get_models(force: bool = False) -> list:
+    with _models_lock:
+        return _get_models_locked(force)
+
+
+def _get_models_locked(force: bool) -> list:
     global _models_cache, _models_cache_time
     if not force and _models_cache and time.time() - _models_cache_time < 300:
         return _models_cache
     try:
         api_key = get_api_key()
         api_base = get_api_base()
-        headers = get_copilot_headers(api_key)
-        resp = httpx.get(f"{api_base}/models", headers=headers, timeout=10)
-        if resp.status_code == 200:
-            _models_cache = resp.json().get("data", [])
-            _models_cache_time = time.time()
-            logger.info("Model list refreshed, total %d models", len(_models_cache))
     except Exception as e:
-        logger.error("Failed to fetch model list: %s", e)
+        logger.error("Failed to authenticate model discovery: %s", e)
+        return _models_cache
+
+    refreshed = False
+    for profile in ("codex", "standard"):
+        try:
+            headers = get_copilot_profile_headers(api_key, profile)
+            resp = httpx.get(f"{api_base}/models", headers=headers, timeout=10)
+            resp.raise_for_status()
+            rows = resp.json()["data"]
+            if not isinstance(rows, list) or not all(isinstance(m, dict) and m.get("id") for m in rows):
+                raise ValueError("Invalid upstream model catalog")
+            _models_by_profile[profile] = rows
+            refreshed = True
+        except Exception as e:
+            logger.warning("Failed to refresh %s model catalog: %s", profile, e)
+    if refreshed:
+        merged = {m["id"]: m for m in _models_by_profile.get("codex", [])}
+        for m in _models_by_profile.get("standard", []):
+            primary = merged.get(m["id"])
+            if primary is None:
+                merged[m["id"]] = {**m, "_cp4cc_chat_profile": "standard"}
+            else:
+                primary_endpoints = primary.get("supported_endpoints")
+                secondary_endpoints = m.get("supported_endpoints") or []
+                if (
+                    primary_endpoints
+                    and "/chat/completions" not in primary_endpoints
+                    and "/chat/completions" in secondary_endpoints
+                ):
+                    merged[m["id"]] = {**primary, "_cp4cc_chat_profile": "standard"}
+        _models_cache = list(merged.values())
+        _models_cache_time = time.time()
+        logger.info("Model list refreshed, total %d unique models", len(_models_cache))
     return _models_cache
 
 
@@ -2136,7 +2177,7 @@ def health():
 @app.get("/v1/models")
 async def list_models():
     """Return model list in Anthropic format"""
-    models = get_models()
+    models = await asyncio.to_thread(get_models)
     return {
         "data": [
             {
@@ -2185,7 +2226,9 @@ async def chat_completions(request: Request):
         raise HTTPException(status_code=401, detail=f"GitHub Copilot authentication failed: {e}")
 
     api_base = get_api_base()
-    copilot_headers = get_copilot_headers(api_key)
+    model_info = await asyncio.to_thread(get_model_info, copilot_model) or {}
+    profile = model_info.get("_cp4cc_chat_profile", "codex")
+    copilot_headers = get_copilot_profile_headers(api_key, profile)
     endpoint = "/chat/completions"
     is_stream = forward_body.get("stream", False)
     url = f"{api_base}{endpoint}"
@@ -2216,7 +2259,7 @@ async def chat_completions(request: Request):
                                 if auth_retry_count == 0 and is_expired_ide_token_error(status, error_msg):
                                     auth_retry_count += 1
                                     logger.warning("Upstream %s req=%s returned expired token; refreshing and retrying once", endpoint, req_id[:8])
-                                    target_url, headers = refresh_upstream_auth_after_401(req_id, endpoint, error_msg)
+                                    target_url, headers = refresh_upstream_auth_after_401(req_id, endpoint, error_msg, profile=profile)
                                     continue
                                 if busy_retry_count < UPSTREAM_BUSY_RETRIES and is_retryable_upstream_error(status, error_msg):
                                     busy_retry_count += 1
@@ -2253,7 +2296,7 @@ async def chat_completions(request: Request):
             resp = await client.post(target_url, headers=headers, json=forward_body)
             if is_expired_ide_token_error(resp.status_code, resp.text):
                 logger.warning("Upstream %s req=%s returned expired token; refreshing and retrying once", endpoint, req_id[:8])
-                target_url, headers = refresh_upstream_auth_after_401(req_id, endpoint, resp.text)
+                target_url, headers = refresh_upstream_auth_after_401(req_id, endpoint, resp.text, profile=profile)
                 resp = await client.post(target_url, headers=headers, json=forward_body)
             busy_retry_count = 0
             while busy_retry_count < UPSTREAM_BUSY_RETRIES and is_retryable_upstream_error(resp.status_code, resp.text):
@@ -2819,7 +2862,7 @@ async def messages(request: Request):
 @app.get("/v1/models/refresh")
 async def refresh_models():
     """Force refresh model list"""
-    models = get_models(force=True)
+    models = await asyncio.to_thread(get_models, force=True)
     return {"count": len(models), "models": [m["id"] for m in models]}
 
 

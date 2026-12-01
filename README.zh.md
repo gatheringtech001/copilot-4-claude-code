@@ -111,8 +111,11 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8082 ANTHROPIC_AUTH_TOKEN=dummy claude
 | `GET /health` | 健康检查 |
 | `GET /v1/models` | 获取可用模型列表（Anthropic 格式） |
 | `POST /v1/messages` | 主代理接口（Anthropic 格式） |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (Gemini, etc.) |
 | `POST /v1/responses` | 面向 Codex 的 OpenAI Responses API 接口 |
 | `GET /v1/models/refresh` | 强制刷新模型列表 |
+
+模型列表合并两套 Copilot 请求配置返回的模型。Chat Completions 会自动选择上游请求配置；Gemini 走此接口，不走 Codex 的 Responses 接口。列出的模型不一定支持所有 API 接口。
 | `GET /audit/sessions` | 列出所有审计 session 文件 |
 | `GET /audit/current` | 当前 session 审计日志（JSON） |
 | `GET /ui` | 可视化 Dashboard |
