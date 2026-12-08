@@ -228,6 +228,141 @@ def test_sanitize_responses_payload_omits_oversized_data_image(cp4cc):
     assert replacement["type"] == "input_text"
     assert "cp4cc image attachment omitted" in replacement["text"]
     assert "CP4CC_IMAGE_SINGLE_CHAR_LIMIT" in replacement["text"]
+    assert "explicitly inspect" not in replacement["text"]
+    assert "Do NOT call view_image" in replacement["text"]
+
+
+def test_sanitize_responses_payload_dedupes_identical_sha256_and_keeps_latest_copy(cp4cc, monkeypatch):
+    monkeypatch.setattr(cp4cc, "IMAGE_MAX_FORWARDED", 2)
+    img_a = "data:image/png;base64," + ("A" * 512)
+    img_b = "data:image/png;base64," + ("B" * 512)
+    body = {
+        "model": "gpt-6.2-sol",
+        "stream": True,
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": "call_a_old",
+                "output": [{"type": "input_image", "image_url": img_a}],
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_b",
+                "output": [{"type": "input_image", "image_url": img_b}],
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_a_new",
+                "output": [{"type": "input_image", "image_url": img_a}],
+            },
+        ],
+    }
+
+    sanitized, report = cp4cc.sanitize_responses_payload(body)
+
+    # Without sha256 dedupe under max_forwarded=2, duplicate img_a would consume both slots or evict img_b
+    # if repeated again; with dedupe, newest img_a + img_b are both kept and older img_a is marked duplicate.
+    assert report["images"] == 3
+    assert report["kept"] == 2
+    assert report["omitted"] == 1
+    assert report["deduped"] == 1
+    assert sanitized["input"][1]["output"][0]["image_url"] == img_b
+    assert sanitized["input"][2]["output"][0]["image_url"] == img_a
+    dup_placeholder = sanitized["input"][0]["output"][0]
+    assert dup_placeholder["type"] == "input_text"
+    assert "duplicate image sha256=" in dup_placeholder["text"]
+    assert "Do NOT call view_image" in dup_placeholder["text"]
+    assert "explicitly inspect" not in dup_placeholder["text"]
+    assert "saved=" not in dup_placeholder["text"]
+
+
+def test_sanitize_responses_payload_window_and_budget_omissions_forbid_re_reading(cp4cc, monkeypatch):
+    monkeypatch.setattr(cp4cc, "IMAGE_MAX_FORWARDED", 2)
+    monkeypatch.setattr(cp4cc, "IMAGE_TOTAL_CHAR_LIMIT", 1800)
+    imgs = [f"data:image/png;base64,{chr(65 + i) * 700}" for i in range(4)]
+    body = {
+        "model": "gpt-6.2-sol",
+        "stream": True,
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": f"call_{i}",
+                "output": [{"type": "input_image", "image_url": img}],
+            }
+            for i, img in enumerate(imgs)
+        ],
+    }
+
+    sanitized, report = cp4cc.sanitize_responses_payload(body)
+
+    # Each image is ~722 chars; budget 1800 fits 2 images (~1444 chars), older 2 are omitted.
+    assert report["images"] == 4
+    assert report["kept"] == 2
+    assert report["omitted"] == 2
+    for idx in (0, 1):
+        omitted_item = sanitized["input"][idx]["output"][0]
+        assert omitted_item["type"] == "input_text"
+        assert "cp4cc image attachment omitted" in omitted_item["text"]
+        assert "Earlier-context image attachment compacted" in omitted_item["text"]
+        assert "Do NOT call view_image" in omitted_item["text"]
+        assert "explicitly inspect" not in omitted_item["text"]
+        assert "saved=" not in omitted_item["text"]
+    assert sanitized["input"][2]["output"][0]["image_url"] == imgs[2]
+    assert sanitized["input"][3]["output"][0]["image_url"] == imgs[3]
+
+
+def test_sanitize_responses_payload_handles_oversized_duplicate_cleanly(cp4cc):
+    big_image = "data:image/png;base64," + ("Z" * (cp4cc.IMAGE_SINGLE_CHAR_LIMIT + 64))
+    body = {
+        "model": "gpt-6.2-sol",
+        "stream": True,
+        "input": [
+            {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": big_image}]},
+            {"type": "function_call_output", "call_id": "c2", "output": [{"type": "input_image", "image_url": big_image}]},
+        ],
+    }
+
+    sanitized, report = cp4cc.sanitize_responses_payload(body)
+
+    assert report["images"] == 2
+    assert report["kept"] == 0
+    assert report["omitted"] == 2
+    assert report["deduped"] == 1
+    # Latest occurrence reports single-image oversize; older copy reports duplicate
+    assert "CP4CC_IMAGE_SINGLE_CHAR_LIMIT" in sanitized["input"][1]["output"][0]["text"]
+    assert "duplicate image sha256=" in sanitized["input"][0]["output"][0]["text"]
+
+
+def test_sanitize_responses_payload_deprioritizes_reread_images_against_ping_pong_eviction(cp4cc, monkeypatch):
+    monkeypatch.setattr(cp4cc, "IMAGE_MAX_FORWARDED", 2)
+    img_1 = "data:image/png;base64," + ("1" * 400)
+    img_2 = "data:image/png;base64," + ("2" * 400)
+    img_3 = "data:image/png;base64," + ("3" * 400)
+    # Turn 1 had img_1, img_2, img_3 (so img_1 was omitted outside window=2);
+    # Turn 2 model mistakenly re-reads img_1: fresh images (img_2, img_3) keep priority
+    # over repeated img_1 so re-reading img_1 CANNOT evict img_2 or img_3 into a ping-pong loop.
+    body = {
+        "model": "gpt-6.2-sol",
+        "stream": True,
+        "input": [
+            {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": img_1}]},
+            {"type": "function_call_output", "call_id": "c2", "output": [{"type": "input_image", "image_url": img_2}]},
+            {"type": "function_call_output", "call_id": "c3", "output": [{"type": "input_image", "image_url": img_3}]},
+            {"type": "function_call_output", "call_id": "c1_retry", "output": [{"type": "input_image", "image_url": img_1}]},
+        ],
+    }
+
+    sanitized, report = cp4cc.sanitize_responses_payload(body)
+
+    assert report["images"] == 4
+    assert report["kept"] == 2
+    assert report["omitted"] == 2
+    assert report["deduped"] == 1
+    assert sanitized["input"][1]["output"][0]["image_url"] == img_2
+    assert sanitized["input"][2]["output"][0]["image_url"] == img_3
+    retry_placeholder = sanitized["input"][3]["output"][0]["text"]
+    assert "ALREADY submitted earlier" in retry_placeholder
+    assert "Do NOT call view_image" in retry_placeholder
 
 
 def test_synthetic_responses_error_events_fail_the_stream(cp4cc):

@@ -548,8 +548,8 @@ def _float_env(name: str, default: float) -> float:
 
 
 IMAGE_SINGLE_CHAR_LIMIT = _int_env("CP4CC_IMAGE_SINGLE_CHAR_LIMIT", 1_000_000)
-IMAGE_TOTAL_CHAR_LIMIT = _int_env("CP4CC_IMAGE_TOTAL_CHAR_LIMIT", 1_200_000)
-IMAGE_MAX_FORWARDED = _int_env("CP4CC_IMAGE_MAX_FORWARDED", 4)
+IMAGE_TOTAL_CHAR_LIMIT = _int_env("CP4CC_IMAGE_TOTAL_CHAR_LIMIT", 2_000_000)
+IMAGE_MAX_FORWARDED = _int_env("CP4CC_IMAGE_MAX_FORWARDED", 8)
 IMAGE_ATTACHMENT_DIR = LOGS_DIR / "image_attachments"
 DATA_IMAGE_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.*)$", re.DOTALL)
 UPSTREAM_BUSY_RETRIES = _int_env("CP4CC_UPSTREAM_BUSY_RETRIES", 2)
@@ -628,15 +628,43 @@ def _collect_data_images(value, path: tuple = ()) -> list[dict]:
     return found
 
 
-def _image_placeholder(ref: dict, reason: str) -> str:
-    saved_path = _save_data_image(ref["url"], ref)
-    saved = f", saved={saved_path}" if saved_path else ""
+def _image_placeholder(ref: dict, reason: str, omit_kind: str = "window") -> str:
+    if omit_kind == "single_oversize":
+        saved_path = _save_data_image(ref["url"], ref)
+        saved = f", saved={saved_path}" if saved_path else ""
+        guidance = (
+            "CRITICAL: Do NOT call view_image or re-open this oversized image as-is; "
+            "if visual details are strictly required, create a downscaled or cropped copy first."
+        )
+    elif omit_kind == "duplicate_loop":
+        saved = ""
+        guidance = (
+            "CRITICAL: This image was ALREADY submitted earlier in this conversation and re-opening it "
+            "evicts other images from the proxy window. Do NOT call view_image on this file or any "
+            "previously viewed image again; summarize what you already observed or note which images "
+            "exceeded the single-turn window and finish."
+        )
+    elif omit_kind == "duplicate":
+        saved = ""
+        guidance = (
+            "CRITICAL: An identical copy of this image (same sha256) is already included in this request. "
+            "Do NOT call view_image or re-open this image again."
+        )
+    else:
+        saved = ""
+        guidance = (
+            "CRITICAL: Earlier-context image attachment compacted to stay within proxy forwarding budget "
+            "(either already delivered in an earlier turn or exceeding the single-request image window). "
+            "Do NOT call view_image again on this image or any previously requested image—re-calling "
+            "view_image will immediately evict other images and cause a loop. "
+            "Proceed directly using your prior observations, or explicitly report which images were "
+            "compacted outside the window without re-opening them."
+        )
     return (
         "[cp4cc image attachment omitted before GitHub Copilot forwarding: "
         f"path={ref['path_str']}, mime={ref['mime']}, chars={ref['chars']}, "
         f"approx_bytes={ref.get('approx_bytes', 0)}, sha256={ref['sha256']}{saved}, "
-        f"reason={reason}. The original image remains available locally; use a smaller "
-        "crop or explicitly inspect the saved file when visual details are required.]"
+        f"reason={reason}. {guidance}]"
     )
 
 
@@ -746,19 +774,54 @@ def sanitize_responses_payload(body: dict) -> tuple[dict, dict]:
 
     keep_paths: set[tuple] = set()
     omit_reasons: dict[tuple, str] = {}
+    omit_kinds: dict[tuple, str] = {}
     total_chars = 0
     kept = 0
-    for ref in reversed(refs):
+    deduped = 0
+    first_index_by_hash: dict[str, int] = {}
+    count_by_hash: dict[str, int] = {}
+    for idx, ref in enumerate(refs):
+        digest = ref.get("sha256", "")
+        if digest:
+            first_index_by_hash.setdefault(digest, idx)
+            count_by_hash[digest] = count_by_hash.get(digest, 0) + 1
+
+    # Prioritize images on their FIRST appearance (count == 1) in reverse order so newly
+    # opened images get forwarded, while re-reads of old images (count > 1) are deprioritized
+    # and omitted first if the window/budget is tight, immediately halting any ping-pong loop!
+    unique_latest_refs: list[dict] = []
+    seen_latest: set[str] = set()
+    for idx in range(len(refs) - 1, -1, -1):
+        ref = refs[idx]
+        digest = ref.get("sha256", "")
+        if digest and digest in seen_latest:
+            omit_reasons[ref["path"]] = f"duplicate image sha256={digest} already present in request"
+            omit_kinds[ref["path"]] = "duplicate"
+            deduped += 1
+        else:
+            if digest:
+                seen_latest.add(digest)
+            unique_latest_refs.append(ref)
+
+    fresh_refs = [r for r in unique_latest_refs if count_by_hash.get(r.get("sha256", ""), 1) == 1]
+    repeated_refs = [r for r in unique_latest_refs if count_by_hash.get(r.get("sha256", ""), 1) > 1]
+
+    for ref in fresh_refs + repeated_refs:
+        digest = ref.get("sha256", "")
+        is_repeat = count_by_hash.get(digest, 1) > 1
         if ref["chars"] > IMAGE_SINGLE_CHAR_LIMIT:
             omit_reasons[ref["path"]] = (
                 f"single image exceeds CP4CC_IMAGE_SINGLE_CHAR_LIMIT={IMAGE_SINGLE_CHAR_LIMIT}"
             )
+            omit_kinds[ref["path"]] = "single_oversize"
         elif kept >= IMAGE_MAX_FORWARDED:
             omit_reasons[ref["path"]] = f"forwarded image count exceeds CP4CC_IMAGE_MAX_FORWARDED={IMAGE_MAX_FORWARDED}"
+            omit_kinds[ref["path"]] = "duplicate_loop" if is_repeat else "window"
         elif total_chars + ref["chars"] > IMAGE_TOTAL_CHAR_LIMIT:
             omit_reasons[ref["path"]] = (
                 f"image data budget exceeds CP4CC_IMAGE_TOTAL_CHAR_LIMIT={IMAGE_TOTAL_CHAR_LIMIT}"
             )
+            omit_kinds[ref["path"]] = "duplicate_loop" if is_repeat else "window"
         else:
             keep_paths.add(ref["path"])
             total_chars += ref["chars"]
@@ -772,7 +835,10 @@ def sanitize_responses_payload(body: dict) -> tuple[dict, dict]:
             if value.get("type") in ("input_image", "image") and _is_data_image_url(image_url):
                 if path in keep_paths:
                     return dict(value)
-                return {"type": "input_text", "text": _image_placeholder(by_path[path], omit_reasons[path])}
+                return {
+                    "type": "input_text",
+                    "text": _image_placeholder(by_path[path], omit_reasons[path], omit_kinds[path]),
+                }
             source = value.get("source")
             if (
                 isinstance(source, dict)
@@ -782,7 +848,10 @@ def sanitize_responses_payload(body: dict) -> tuple[dict, dict]:
                 and path in by_path
                 and path not in keep_paths
             ):
-                return {"type": "text", "text": _image_placeholder(by_path[path], omit_reasons[path])}
+                return {
+                    "type": "text",
+                    "text": _image_placeholder(by_path[path], omit_reasons[path], omit_kinds[path]),
+                }
             return {key: clone(child, path + (key,)) for key, child in value.items()}
         if isinstance(value, list):
             return [clone(child, path + (index,)) for index, child in enumerate(value)]
@@ -795,6 +864,7 @@ def sanitize_responses_payload(body: dict) -> tuple[dict, dict]:
         "images": len(refs),
         "kept": len(keep_paths),
         "omitted": omitted,
+        "deduped": deduped,
         "kept_chars": total_chars,
         "omitted_chars": omitted_chars,
         "single_char_limit": IMAGE_SINGLE_CHAR_LIMIT,
@@ -2638,7 +2708,7 @@ async def responses(request: Request):
             asyncio.to_thread(log_request_diag, req_id, "/v1/responses", body.get("model", ""),
                               state.model, request, body, forward_body), deadline,
         )
-        if report.get("omitted"):
+        if report.get("images"):
             logger.info("responses req=%s image_sanitize=%s", req_id[:8], json.dumps(report))
         if forward_body.get("stream", False):
             stream_response = AuditedResponsesStream(
