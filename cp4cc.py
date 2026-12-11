@@ -1978,11 +1978,23 @@ def _responses_content_to_text(content) -> str:
     return ""
 
 
+def normalize_upstream_reasoning_effort(body: dict) -> None:
+    """Adjust unsupported effort on the outgoing copy for this Copilot model."""
+    if body["model"] != "gemini-3.8-flash":
+        return
+    if body.get("reasoning_effort") == "minimal":
+        body["reasoning_effort"] = "low"
+    reasoning = body.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning.get("effort") == "minimal":
+        body["reasoning"] = {**reasoning, "effort": "low"}
+
+
 def normalize_chat_completion_request(body: dict, mapped_model: str) -> dict:
     result = {k: v for k, v in body.items() if not k.startswith("_")}
     result["model"] = mapped_model
     if "max_tokens" in result and "max_completion_tokens" not in result:
         result["max_completion_tokens"] = result.pop("max_tokens")
+    normalize_upstream_reasoning_effort(result)
     return result
 
 
@@ -2268,6 +2280,7 @@ def upstream_body(body: dict, mapped_model: str) -> dict:
         mapped_model = "gpt-5.6-sol-fast"
         result.pop("service_tier")
     result["model"] = mapped_model
+    normalize_upstream_reasoning_effort(result)
     return result
 
 

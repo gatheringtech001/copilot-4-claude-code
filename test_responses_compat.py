@@ -112,6 +112,33 @@ def test_forward_body_keeps_non_fast_service_tier_for_upstream_validation(cp4cc)
     assert result["service_tier"] == "default"
 
 
+@pytest.mark.parametrize("normalize", ["normalize_chat_completion_request", "upstream_body"])
+@pytest.mark.parametrize(("mapped_model", "effort", "expected"), [
+    ("gemini-3.8-flash", "minimal", "low"),
+    ("gemini-3.8-flash", "low", "low"),
+    ("gemini-3.8-flash", "medium", "medium"),
+    ("gemini-3.8-flash", "high", "high"),
+    ("gpt-5.5", "minimal", "minimal"),
+    ("gemini-4-neon", "minimal", "minimal"),
+])
+@pytest.mark.parametrize("effort_field", ["reasoning_effort", "reasoning"])
+def test_forward_normalizes_reasoning_effort_for_mapped_model(
+    cp4cc, normalize, mapped_model, effort, expected, effort_field,
+):
+    value = effort if effort_field == "reasoning_effort" else {"effort": effort, "summary": "auto"}
+    body = {"model": "client-alias", effort_field: value}
+
+    result = getattr(cp4cc, normalize)(body, mapped_model)
+
+    assert result["model"] == mapped_model
+    if effort_field == "reasoning_effort":
+        assert result[effort_field] == expected
+        assert body[effort_field] == effort
+    else:
+        assert result[effort_field] == {"effort": expected, "summary": "auto"}
+        assert body[effort_field] == {"effort": effort, "summary": "auto"}
+
+
 def test_update_usage_from_sse_line_extracts_responses_usage(cp4cc):
     usage = {}
     line = 'data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}'
